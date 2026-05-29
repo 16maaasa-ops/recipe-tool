@@ -2,3 +2,6 @@
 __pycache__/
 *.pyc
 .DS_Store
+client_secret*.json
+get_token.py
+token.json
