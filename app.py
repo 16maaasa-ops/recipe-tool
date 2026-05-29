@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
+HEADERS = ["保存日時", "食材", "設定", "レシピ名", "レシピ内容"]
 
 
 def get_secret(key):
@@ -32,21 +33,25 @@ def get_sheets_client():
     return gspread.authorize(creds)
 
 
-def save_favorite(ingredients, cooking_time, servings, cuisine, recipe_text):
+def ensure_headers(worksheet):
+    first_row = worksheet.row_values(1)
+    if first_row != HEADERS:
+        worksheet.clear()
+        worksheet.append_row(HEADERS)
+
+
+def save_favorite(ingredients, cooking_time, servings, cuisine, recipe_name, recipe_content):
     try:
         gc = get_sheets_client()
         sh = gc.open_by_key(get_secret("GOOGLE_SPREADSHEET_ID"))
         worksheet = sh.sheet1
-
-        if not worksheet.get_all_values():
-            worksheet.append_row(["保存日時", "食材", "設定", "レシピ内容"])
-
+        ensure_headers(worksheet)
         settings = f"{cooking_time} / {servings} / {cuisine}"
         now = datetime.now().strftime("%Y-%m-%d %H:%M")
-        worksheet.append_row([now, ingredients, settings, recipe_text])
+        worksheet.append_row([now, ingredients, settings, recipe_name, recipe_content])
         return True
     except Exception as e:
-        st.error(f"保存に失敗しました。時間をおいて再度お試しください。\n\n詳細：{str(e)}")
+        st.error(f"保存に失敗しました。\n\n詳細：{str(e)}")
         return False
 
 
@@ -55,20 +60,56 @@ def load_favorites():
         gc = get_sheets_client()
         sh = gc.open_by_key(get_secret("GOOGLE_SPREADSHEET_ID"))
         worksheet = sh.sheet1
-        return worksheet.get_all_records()
+        all_values = worksheet.get_all_values()
+        if len(all_values) <= 1:
+            return []
+        headers = all_values[0]
+        rows = []
+        for i, row in enumerate(all_values[1:], start=2):
+            row_dict = dict(zip(headers, row))
+            row_dict["_row_index"] = i
+            rows.append(row_dict)
+        return rows
     except Exception as e:
         st.error(f"お気に入りの読み込みに失敗しました。\n\n詳細：{str(e)}")
         return []
 
 
+def delete_favorite(row_index):
+    try:
+        gc = get_sheets_client()
+        sh = gc.open_by_key(get_secret("GOOGLE_SPREADSHEET_ID"))
+        worksheet = sh.sheet1
+        worksheet.delete_rows(row_index)
+        return True
+    except Exception as e:
+        st.error(f"削除に失敗しました。\n\n詳細：{str(e)}")
+        return False
+
+
+def parse_recipes(text):
+    recipes = []
+    sections = text.split("---")
+    for section in sections:
+        section = section.strip()
+        if not section or "##" not in section:
+            continue
+        name = ""
+        for line in section.split("\n"):
+            if line.startswith("## "):
+                name = line.replace("## ", "").strip()
+                break
+        if name:
+            recipes.append({"name": name, "content": section})
+    return recipes if recipes else [{"name": "レシピ", "content": text}]
+
+
 def get_recipes(ingredients, cooking_time, servings, cuisine):
     api_key = get_secret("ANTHROPIC_API_KEY")
-
     if not api_key:
         raise ValueError("APIキーが設定されていません。")
 
     client = anthropic.Anthropic(api_key=api_key)
-
     prompt = f"""以下の条件でレシピを3つ提案してください。
 
 食材：{ingredients}
@@ -90,14 +131,13 @@ def get_recipes(ingredients, cooking_time, servings, cuisine):
 
 ---
 
-料理初心者でもわかりやすい、丁寧な説明でお願いします。日本語で回答してください。"""
+料理初心者でもわかりやすい、丁寧な説明でお願いします。日本語で回答してください。レシピとレシピの間は必ず「---」で区切ってください。"""
 
     message = client.messages.create(
         model="claude-sonnet-4-6",
         max_tokens=2000,
         messages=[{"role": "user", "content": prompt}],
     )
-
     return message.content[0].text
 
 
@@ -110,14 +150,12 @@ def main():
 
     with tab1:
         st.divider()
-
         ingredients = st.text_area(
             "食材を入力してください",
             placeholder="例：卵、玉ねぎ、鶏肉、醤油、みりん",
             height=100,
             help="カンマ（、）で区切って入力してください",
         )
-
         col1, col2, col3 = st.columns(3)
         with col1:
             cooking_time = st.selectbox("調理時間", ["15分以内", "30分以内", "1時間以内", "時間制限なし"])
@@ -126,8 +164,8 @@ def main():
         with col3:
             cuisine = st.selectbox("料理ジャンル", ["なんでも", "和食", "洋食", "中華", "イタリアン"])
 
-        if "recipe_result" not in st.session_state:
-            st.session_state.recipe_result = None
+        if "recipes" not in st.session_state:
+            st.session_state.recipes = []
         if "last_inputs" not in st.session_state:
             st.session_state.last_inputs = {}
 
@@ -144,35 +182,19 @@ def main():
                 with st.spinner("レシピを考えています...しばらくお待ちください"):
                     try:
                         result = get_recipes(ingredients, cooking_time, servings, cuisine)
-                        st.session_state.recipe_result = result
+                        st.session_state.recipes = parse_recipes(result)
                     except ValueError as e:
                         st.error(str(e))
                     except Exception as e:
-                        st.error(f"エラーが発生しました。しばらくしてから再度お試しください。\n\n詳細：{str(e)}")
+                        st.error(f"エラーが発生しました。\n\n詳細：{str(e)}")
 
-        if st.session_state.recipe_result:
+        if st.session_state.recipes:
             st.divider()
-            st.success("レシピが見つかりました！")
-            st.markdown(st.session_state.recipe_result)
+            st.success(f"{len(st.session_state.recipes)}つのレシピが見つかりました！")
 
-            col_a, col_b = st.columns(2)
-            with col_a:
-                if st.button("別のレシピを提案する", use_container_width=True):
-                    inputs = st.session_state.last_inputs
-                    with st.spinner("別のレシピを考えています..."):
-                        try:
-                            result = get_recipes(
-                                inputs["ingredients"],
-                                inputs["cooking_time"],
-                                inputs["servings"],
-                                inputs["cuisine"],
-                            )
-                            st.session_state.recipe_result = result
-                            st.rerun()
-                        except Exception as e:
-                            st.error(f"エラーが発生しました。\n\n詳細：{str(e)}")
-            with col_b:
-                if st.button("⭐ お気に入りに保存", use_container_width=True):
+            for i, recipe in enumerate(st.session_state.recipes):
+                st.markdown(recipe["content"])
+                if st.button(f"⭐ 「{recipe['name']}」をお気に入りに保存", key=f"save_{i}", use_container_width=True):
                     inputs = st.session_state.last_inputs
                     with st.spinner("保存しています..."):
                         success = save_favorite(
@@ -180,14 +202,30 @@ def main():
                             inputs["cooking_time"],
                             inputs["servings"],
                             inputs["cuisine"],
-                            st.session_state.recipe_result,
+                            recipe["name"],
+                            recipe["content"],
                         )
                         if success:
-                            st.success("お気に入りに保存しました！")
+                            st.success(f"「{recipe['name']}」をお気に入りに保存しました！")
+                st.divider()
+
+            if st.button("別のレシピを提案する", use_container_width=True):
+                inputs = st.session_state.last_inputs
+                with st.spinner("別のレシピを考えています..."):
+                    try:
+                        result = get_recipes(
+                            inputs["ingredients"],
+                            inputs["cooking_time"],
+                            inputs["servings"],
+                            inputs["cuisine"],
+                        )
+                        st.session_state.recipes = parse_recipes(result)
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"エラーが発生しました。\n\n詳細：{str(e)}")
 
     with tab2:
         st.subheader("⭐ お気に入りレシピ一覧")
-
         if st.button("最新の状態に更新", use_container_width=True):
             st.rerun()
 
@@ -197,10 +235,18 @@ def main():
         if not favorites:
             st.info("まだお気に入りがありません。レシピを提案してもらって ⭐ボタンを押してみましょう！")
         else:
+            st.caption(f"保存済み：{len(favorites)}件")
             for fav in reversed(favorites):
-                with st.expander(f"📅 {fav.get('保存日時', '')}　食材：{fav.get('食材', '')[:20]}..."):
-                    st.caption(f"設定：{fav.get('設定', '')}")
+                row_index = fav.get("_row_index")
+                recipe_name = fav.get("レシピ名", "レシピ")
+                with st.expander(f"⭐ {recipe_name}　｜　📅 {fav.get('保存日時', '')}"):
+                    st.caption(f"食材：{fav.get('食材', '')}　｜　{fav.get('設定', '')}")
                     st.markdown(fav.get("レシピ内容", ""))
+                    if st.button("🗑️ 削除する", key=f"delete_{row_index}"):
+                        with st.spinner("削除しています..."):
+                            if delete_favorite(row_index):
+                                st.success("削除しました！")
+                                st.rerun()
 
 
 if __name__ == "__main__":
